@@ -26,14 +26,17 @@ button{cursor:pointer}.sub{color:var(--sub);font-size:13px}.warn{color:var(--war
 .total{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
 .hist{border-top:1px solid var(--line);padding:8px 0}.hist div:last-child{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .tie{display:grid;grid-template-columns:1fr 6em;gap:6px;margin-bottom:6px;align-items:center}
+.odds{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.odds label{font-size:13px;color:var(--sub)}
+.tk{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-variant-numeric:tabular-nums;padding:3px 0;font-size:16px}.tk span:first-child{white-space:nowrap}
 </style>
 </head>
 <body>
 <h1>三人共同馬券</h1>
-<div class="sub">予算30,000円（1人10,000円）。このアプリは馬券の購入はしません。<span id="offline"></span></div>
+<div class="sub">予算は下で入力します。三連単マルチが予算に収まればそちらを出します（上限3万円。保険は予算外）。収まらないときだけ三連複に切り替わります。このアプリは馬券の購入はしません。<span id="offline"></span></div>
 
 <section><h2>レース</h2>
 <div class="race"><label class="sub">レース名（任意）<input id="race"></label><label class="sub">出走頭数<select id="count"></select></label></div>
+<label class="sub">予算（円）<input id="budget" inputmode="numeric" placeholder="30000"></label>
 <div class="sub">頭数に合わせて馬番を1番から選べます（最大18頭）。</div>
 </section>
 
@@ -41,6 +44,11 @@ button{cursor:pointer}.sub{color:var(--sub);font-size:13px}.warn{color:var(--war
 <div class="row sub"><span></span><span>◎</span><span>◯</span><span>☆ 穴</span></div>
 <div id="marks"></div>
 <div class="sub">馬番を選びます。「外す」は取消・除外で選び直せないときだけ使います。</div>
+</section>
+
+<section><h2>2. 単勝オッズ（任意）</h2>
+<div class="sub">印の付いた馬だけ入力します。入れると、配当の目安が出ます。空欄でも買い目は出ます。</div>
+<div id="oddsBox" class="odds"></div>
 </section>
 
 <div id="out" aria-live="polite"></div>
@@ -67,13 +75,146 @@ function perms(a){const r=[];for(const x of a)for(const y of a)for(const z of a)
 function combos(a){const r=[];for(let i=0;i<a.length;i++)for(let j=i+1;j<a.length;j++)for(let k=j+1;k<a.length;k++)r.push([a[i],a[j],a[k]]);return r}
 const num=(x,y)=>x-y;
 
+
+const UNIT=100;
+const MARK_W=[3,2,1];            // ◎ ◯ ☆ の評価点（1人ぶん）
+const OWN_BONUS=4;               // 3人それぞれが付けた3頭の組の加点
+const WIN_RATE=1.25;             // 単勝の払戻率80% → 1/オッズの合計は約1.25
+const TRIO_RATE=0.75;            // 三連複の払戻率
+
+
 // people: [[◎,◯,☆],...] (馬番。外した印は0)
 function analyze(people){
   const all=[...new Set(people.flat().filter(Boolean))].sort(num);
-  const support={};people.forEach(p=>{if(p[0])support[p[0]]=(support[p[0]]||0)+1});
-  return {all,support,honmei:Object.keys(support).map(Number),
+  const support={},score={};all.forEach(h=>score[h]=0);
+  people.forEach(p=>{if(p[0])support[p[0]]=(support[p[0]]||0)+1;p.forEach((h,j)=>{if(h)score[h]+=MARK_W[j]})});
+  const own=[...new Set(people.filter(p=>p.every(Boolean)&&new Set(p).size===3).map(p=>[...p].sort(num).join()))];
+  return {all,support,score,own,honmei:Object.keys(support).map(Number),
     circle:[...new Set(people.map(p=>p[1]).filter(Boolean))].sort(num),
     star:[...new Set(people.map(p=>p[2]).filter(Boolean))].sort(num)};
+}
+// 三連複の厚張り：4つのフォーメーション（全＝印の馬すべて）を重ねて買う。重なった組は金額が足される
+const LAYERS=[{id:1,name:"◎◎全",slots:["G","G","*"],note:"◎ － ◎ － 全"},
+  {id:2,name:"◎◯全",slots:["G","C","*"],note:"◎ － ◯ － 全"},
+  {id:3,name:"◎☆全",slots:["G","S","*"],note:"◎ － ☆ － 全"},
+  {id:4,name:"保険",slots:["S","S","*"],note:"☆ － ☆ － 全"}];
+const LAYER_W={1:4,2:3,3:2,4:1};
+function cls(info,h){return info.support[h]?"G":info.circle.includes(h)?"C":"S"}
+function slotHorses(info,k){return k==="*"?info.all:info.all.filter(h=>cls(info,h)===k)}
+function layerTrios(info,L){
+  const sets=L.slots.map(k=>new Set(slotHorses(info,k)));
+  return combos(info.all).filter(c=>[[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
+    .some(([a,b,d])=>sets[0].has(c[a])&&sets[1].has(c[b])&&sets[2].has(c[d])));
+}
+// 三連複の配当の目安：単勝オッズからハービル式で3頭が3着内に入る確率を出し、払戻率75%で割る
+function estOdds(c,odds){
+  const p=c.map(h=>{const o=Number(odds&&odds[h]);return o>=1?(1/o)/WIN_RATE:NaN});
+  if(p.some(x=>!(x>0)))return null;
+  let P=0;
+  for(const [i,j,k] of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]){
+    const d1=1-p[i],d2=1-p[i]-p[j];
+    if(!(d1>0)||!(d2>0))return null;
+    P+=p[i]*p[j]*p[k]/d1/d2;
+  }
+  return P>0?{p:P,odds:TRIO_RATE/P}:null;
+}
+// U口を、重みに比例して配る（各組は最低1口。最大剰余法）
+function allocate(w,U){
+  const n=w.length,S=w.reduce((s,x)=>s+x,0);
+  const ideal=w.map(x=>U*x/S),u=ideal.map(x=>Math.max(1,Math.floor(x)));
+  let diff=U-u.reduce((s,x)=>s+x,0);
+  const frac=i=>ideal[i]-u[i];
+  while(diff>0){let b=0;for(let i=1;i<n;i++)if(frac(i)>frac(b))b=i;u[b]++;diff--}
+  while(diff<0){let b=-1;for(let i=0;i<n;i++)if(u[i]>1&&(b<0||frac(i)<frac(b)))b=i;if(b<0)break;u[b]--;diff++}
+  return u;
+}
+// 各フォーメーションの1点の金額（100円単位）を決める。上のものほど厚く、予算内で使い切る形に近づける
+function allocLayers(ns,U){
+  const ids=ns.map((n,i)=>n>0?i:-1).filter(i=>i>=0);
+  const S=ids.reduce((s,i)=>s+ns[i]*LAYER_W[i+1],0),sc=U/S;
+  let best=null;
+  (function rec(k,prev,cur,sum){
+    if(k===ids.length){
+      const left=U-sum;
+      const cost=ids.reduce((s,i,q)=>s+ns[i]*(cur[q]-sc*LAYER_W[i+1])**2,0)+0.6*left;
+      if(!best||cost<best.cost)best={cost,cur:cur.slice()};return;
+    }
+    for(let a=1;a<=prev;a++){
+      const add=ns[ids[k]]*a;if(sum+add>U)break;
+      cur.push(a);rec(k+1,a,cur,sum+add);cur.pop();
+    }
+  })(0,U,[],0);
+  if(!best)return null;
+  const a=ns.map(()=>0);ids.forEach((i,q)=>a[i]=best.cur[q]);return a;
+}
+function buildTrio(info,odds,budget){
+  const U=Math.min(Math.floor(budget/UNIT),600);   // 探索が重くならないよう、6万円を上限にする
+  const layers=LAYERS.map(L=>({...L,ts:layerTrios(info,L)}));
+  const ns=layers.map(l=>l.ts.length);
+  const union=new Set(layers.flatMap(l=>l.ts.map(c=>c.join())));
+  if(!union.size)return {error:"買える組がありません。印を見直してください。"};
+  const need=ns.reduce((s,x)=>s+x,0);
+  if(U<need)return {error:`予算が足りません。この印では全部で${need}点（各100円）あり、最低でも${(need*UNIT).toLocaleString("ja-JP")}円が必要です。`};
+  const a=allocLayers(ns,U);
+  layers.forEach((l,i)=>{l.units=a[i];l.points=l.ts.length;l.amount=l.points*l.units*UNIT});
+  const act=layers.filter(l=>l.points>0);
+  const sum=new Map();
+  act.forEach(l=>l.ts.forEach(c=>{const k=c.join();sum.set(k,(sum.get(k)||0)+l.units)}));
+  const items=[...sum.entries()].map(([k,u])=>{const c=k.split(",").map(Number),e=estOdds(c,odds);
+    return {c,units:u,est:e?e.odds:null,p:e?e.p:null,gami:e?e.odds*u<U:false,layers:act.filter(l=>l.ts.some(t=>t.join()===k)).map(l=>l.id)}})
+    .sort((x,y)=>y.units-x.units||x.c[0]-y.c[0]||x.c[1]-y.c[1]||x.c[2]-y.c[2]);
+  const used=act.reduce((s,l)=>s+l.amount,0);
+  const known=items.every(t=>t.p!==null);
+  return {U,layers:act,items,n:items.length,used,total:used,notBought:combos(info.all).length-union.size,
+    pHit:known?items.reduce((s,t)=>s+t.p,0):null,gami:items.filter(t=>t.gami),missing:items.filter(t=>t.est===null).length,
+    check:verifyTrio(info,layers,items,used,U)};
+}
+function verifyTrio(info,layers,items,used,U){
+  const keys=items.map(t=>t.c.join());
+  if(new Set(keys).size!==keys.length)return false;
+  if(used>U*UNIT||used<=0)return false;
+  // 全フォーメーションの点を数え直して、組ごとの金額の合計と一致するか
+  let tot=0;layers.forEach(l=>{if(!Number.isInteger(l.units)||l.units<1)return;tot+=l.ts.length*l.units*UNIT});
+  if(tot!==used)return false;
+  if(items.reduce((s,t)=>s+t.units,0)*UNIT!==used)return false;
+  const un=new Set(layers.flatMap(l=>l.ts.map(c=>c.join())));
+  if(un.size!==keys.length||!keys.every(k=>un.has(k)))return false;
+  // 各フォーメーションの組が、定義どおりの組か（クラス条件を別の方法で数え直す）
+  for(const l of layers){
+    const g=h=>cls(info,h);
+    for(const c of l.ts){const k=c.map(g);const G=k.filter(x=>x==="G").length,C=k.filter(x=>x==="C").length,S=k.filter(x=>x==="S").length;
+      const ok=l.id===1?G>=2:l.id===2?G>=1&&C>=1:l.id===3?G>=1&&S>=1:S>=2;if(!ok)return false}
+  }
+  return true;
+}
+// 三連単1点（着順どおり）の配当の目安：ハービル式。払戻率75%
+function estTanTicket(c,odds){
+  const p=c.map(h=>{const o=Number(odds&&odds[h]);return o>=1?(1/o)/WIN_RATE:NaN});
+  if(p.some(x=>!(x>0)))return null;
+  const d1=1-p[0],d2=1-p[0]-p[1];
+  if(!(d1>0)||!(d2>0))return null;
+  return TRIO_RATE/(p[0]*p[1]*p[2]/d1/d2);
+}
+const PLAN_TOTAL=30000;   // 三連単の買い目設計の基準額
+
+// 買い目の最低額（全部の単価が100円）
+function minCost(main){return main.reduce((s,b)=>s+b.tickets.length,0)*UNIT}
+// 単価を下げて予算に収める。本線を優先して残し、保険から先に下げる。見つからなければnull
+function scaleUnits(counts,ub,ht,hu0,U){
+  const base=ub.map(x=>x/UNIT);let best=null;
+  const hr=ht?Array.from({length:hu0/UNIT},(_,i)=>i+1):[0];
+  (function rec(k,cur,sum){
+    if(k===counts.length){
+      for(const h of hr){const cost=sum+ht*h;if(cost>U)continue;
+        // 本線の単価の合計を優先し、同じなら保険が厚いほう
+        const key=[cur.reduce((s,u,q)=>s+u*counts[q],0),h];
+        if(!best||key[0]>best.key[0]||(key[0]===best.key[0]&&key[1]>best.key[1]))best={key,u:cur.slice(),h}}
+      return;
+    }
+    const lim=k?cur[k-1]:base[0];
+    for(let u=1;u<=Math.min(base[k],lim);u++){cur.push(u);rec(k+1,cur,sum+counts[k]*u);cur.pop()}
+  })(0,[],0);
+  return best;
 }
 // 支持数 → 手動順 → オッズが高い順（同数組に不明があれば馬番順）
 function orderHonmei(info,odds,manual){
@@ -86,7 +227,7 @@ function orderHonmei(info,odds,manual){
     return x-y;
   });
 }
-function build(info,abc){
+function build(info,abc,budget){
   const N=info.all.length,a=abc.length,row=TABLE[N+"-"+a];
   if(!row)return null;
   const [units,hu]=row,main=[],hoken=[],L=["A","B","C"];
@@ -115,15 +256,33 @@ function build(info,abc){
       hoken.push({label:"三連複ボックス",axis:null,opp:rest,tickets:combos(rest),unit:hu});}
   }
   const sum=l=>l.reduce((s,b)=>s+b.tickets.length*b.unit,0);
-  return {N,a,main,hoken,total:sum(main)+sum(hoken),check:verify(info,abc,main,hoken)};
+  // 予算が基準の買い目設計に足りないときは、単価を（100円単位で）下げて収める。基準を超える分は使わない
+  let cap=PLAN_TOTAL;
+  if(budget!=null){
+    cap=Math.min(PLAN_TOTAL,budget);
+    if(sum(main)>cap||sum(main)+sum(hoken)>cap){
+      const grp=main.length&&(N===9||main[0].axis===null)?[main.map((_,i)=>i)]:main.map((_,i)=>[i]);
+      // 保険は予算に含めない。先に三連単マルチの単価を決め、余りがあれば保険に回す
+      const sc=scaleUnits(grp.map(g=>g.reduce((s,i)=>s+main[i].tickets.length,0)),grp.map(g=>main[g[0]].unit),
+        0,0,Math.floor(cap/UNIT));
+      if(!sc)return {short:true,N,a,min:minCost(main)};
+      grp.forEach((g,k)=>g.forEach(i=>main[i].unit=sc.u[k]*UNIT));
+      if(hoken.length){
+        const ht=hoken.reduce((s,b)=>s+b.tickets.length,0),left=Math.floor((cap-sum(main))/UNIT);
+        const h=Math.max(1,Math.min(hoken[0].unit/UNIT,Math.floor(left/ht)));
+        hoken.forEach(b=>b.unit=h*UNIT);
+      }
+    }
+  }
+  return {N,a,main,hoken,total:sum(main)+sum(hoken),cap,check:verify(info,abc,main,hoken,cap)};
 }
 // 全組合せを列挙して重複・予算・的中の形を確認
-function verify(info,abc,main,hoken){
+function verify(info,abc,main,hoken,cap){
   const tan=main.flatMap(b=>b.tickets.map(String));
   const fuku=hoken.flatMap(b=>b.tickets.map(t=>[...t].sort(num).join()));
   if(new Set(tan).size!==tan.length||new Set(fuku).size!==fuku.length)return false;
   const total=[...main,...hoken].reduce((s,b)=>s+b.tickets.length*b.unit,0);
-  if(total>30000||[...main,...hoken].some(b=>b.unit%100||!b.tickets.length))return false;
+  if(main.reduce((s,b)=>s+b.tickets.length*b.unit,0)>(cap||PLAN_TOTAL)||(total>(cap||PLAN_TOTAL)&&hoken.some(b=>b.unit!==UNIT))||[...main,...hoken].some(b=>b.unit%100||!b.tickets.length))return false;
   const T=new Set(tan),F=new Set(fuku);
   return combos(info.all).every(c=>{
     const stars=c.filter(h=>info.star.includes(h)).length,hon=c.some(h=>abc.includes(h));
@@ -136,13 +295,14 @@ function verify(info,abc,main,hoken){
 
 <script>
 const KEY="sanin-baken-v1",$=id=>document.getElementById(id);
-const blank=()=>({m:[["","",""],["","",""],["","",""]],manual:[],on:{},race:"",count:18,history:[]});
+const blank=()=>({m:[["","",""],["","",""],["","",""]],manual:[],odds:{},budget:30000,on:{},race:"",count:18,history:[]});
 let st=blank();
 try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.m)st=Object.assign(blank(),s)}catch(e){}
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const yen=n=>n.toLocaleString("ja-JP")+"円";
 const people=()=>st.m.map(p=>p.map(v=>v==="x"?0:Number(v)||0));
+const fmt=x=>x>=100?Math.round(x).toLocaleString("ja-JP"):x.toFixed(1);
 
 function drawMarks(){
   $("marks").innerHTML=st.m.map((p,i)=>`<div class="row"><span>${i+1}人目</span>${p.map((v,j)=>
@@ -151,8 +311,12 @@ function drawMarks(){
     }<option value="x" ${v==="x"?"selected":""}>外す</option></select>`).join("")}</div>`).join("");
 }
 function drawRace(){
-  $("race").value=st.race;
+  $("race").value=st.race;$("budget").value=st.budget;
   $("count").innerHTML=Array.from({length:16},(_,k)=>`<option value="${k+3}" ${st.count==k+3?"selected":""}>${k+3}頭</option>`).join("");
+}
+function drawOdds(){
+  const all=analyze(people()).all;
+  $("oddsBox").innerHTML=all.length?all.map(h=>`<label>${h}番<input inputmode="decimal" data-o="${h}" placeholder="倍" value="${esc(st.odds[h]||"")}"></label>`).join(""):'<div class="sub" style="grid-column:1/-1">印を入れると、ここに入力欄が出ます。</div>';
 }
 let copyText="",ready=false;
 function drawHistory(){
@@ -170,11 +334,59 @@ function drawOut(){
   });
   const fail=m=>out.innerHTML=`<section><h2>買い目</h2>${m.map(x=>`<div class="warn">${x}</div>`).join("")}</section>`;
   if(msg.length)return fail(msg);
-  const ps=people(),info=analyze(ps);
-  const abc=orderHonmei(info,{},st.manual),r=build(info,abc);
-  if(!r)return fail([`N=${info.all.length}・a=${abc.length} は配分表にありません。印を見直してください。`]);
+  const budget=Number(st.budget);
+  if(!(budget>=1000))return fail(["予算を入力してください（例：30000）。"]);
+  const info=analyze(people());
+  if(info.all.length<3)return fail(["印の付いた馬が3頭未満です。三連複が組めません。"]);
+  const abc=orderHonmei(info,{},st.manual),pl=build(info,abc,budget);
+  if(pl&&!pl.short)return drawPlan(info,budget,fail,abc,pl);
+  return drawTrio(info,budget,fail,pl);
+}
+function drawTrio(info,budget,fail,pl){
+  const out=$("out");
+  const r=buildTrio(info,st.odds,budget);
+  if(r.error)return fail([r.error]);
+  const why=pl&&pl.short?`三連単マルチ（保険を除く）は、単価が最低の100円でも${yen(pl.min)}かかり、予算${yen(budget)}に収まらないため、三連複に切り替えました。`:"この印の形には三連単マルチの設計がないため、三連複にしています。";
   if(!r.check)return fail(["検算が合わないため、買い目を表示しません。"]);
 
+  const tags=h=>[info.support[h]?`◎×${info.support[h]}`:"",info.circle.includes(h)?"◯":"",info.star.includes(h)?"☆":""].filter(Boolean).join(" ");
+  const hasOdds=r.items.some(t=>t.est!==null);
+  const byKey=new Map(r.items.map(t=>[t.c.join(),t]));
+  const lkey=l=>"l:"+l.id,on=l=>!!st.on[lkey(l)];
+  const rng=l=>{const ts=l.ts.map(c=>byKey.get(c.join())),e=ts.filter(t=>t.est!==null).map(t=>t.est);
+    if(!e.length)return "";const part=e.length<ts.length?`（${ts.length-e.length}点は目安なし）`:"";
+    const lo=Math.min(...e),hi=Math.max(...e),gm=ts.filter(t=>t.gami).length;
+    return `<div class="sub">目安 ${fmt(lo)}${hi!==lo?"〜"+fmt(hi):""}倍${gm?`　ガミ${gm}点`:""}${part}</div>`};
+  const slotTxt=(l,q)=>slotHorses(info,l.slots[q]).join("・");
+  const lines=l=>[0,1,2].map(q=>`<div>${q+1}頭目　${slotTxt(l,q)}</div>`).join("");
+  const gbox=l=>`<label class="grp${on(l)?" sel":""}"><input type="checkbox" data-on="${lkey(l)}" ${on(l)?"checked":""}><div class="in"><div class="cap">${l.name}　三連複フォーメーション　${l.points}点×${yen(l.units*UNIT)}＝${yen(l.amount)}</div><div class="buy">${lines(l)}</div>${rng(l)}</div></label>`;
+  const tk=t=>`<div class="tk"><span>${t.c.join("-")}　${yen(t.units*UNIT)}</span><span class="sub">${t.est!==null?`目安${fmt(t.est)}倍${t.gami?"（ガミ）":""}`:""}</span></div>`;
+  const lOn=r.layers.filter(on);
+  const totalOn=lOn.reduce((s,l)=>s+l.amount,0);
+  const notes=[];
+  if(hasOdds&&r.missing)notes.push(`オッズ未入力の馬を含む組が${r.missing}組あり、その組は目安が出ません。`);
+  if(hasOdds&&r.gami.length)notes.push(`ガミの目安の組が${r.gami.length}組あります（4つ全部を買ったとき、当たっても払戻が合計${yen(r.total)}に届きません）。`);
+  if(r.pHit!==null)notes.push(`どれかが当たる確率の目安：約${(r.pHit*100).toFixed(1)}%（単勝オッズからの推定。実際の三連複オッズとは別です）`);
+  if(!hasOdds)notes.push("オッズ未入力のため、ガミの確認はできません。");
+  if(r.notBought)notes.push(`買っていない組が${r.notBought}組あります（◎がなく、☆が1頭以下の組。◯◯◯・◯◯☆など）。`);
+
+  out.innerHTML=
+  `<section><div class="warn">${why}</div></section><section><h2>印の一覧</h2>${[...info.all].sort((x,y)=>info.score[y]-info.score[x]||x-y).map(h=>`<div><b>${h}番</b>　${tags(h)}　<span class="sub">${info.score[h]}点・${r.items.filter(t=>t.c.includes(h)).length}組に入る</span></div>`).join("")}
+   <div class="sub">印の馬 ${info.all.length}頭。予算 ${yen(budget)}のうち${yen(r.total)}を使います（100円単位で配るため、端数は余ります）。下の4つのフォーメーションを重ねて買うので、重なる組は金額が足されて厚くなります（例：◎◎◯は「◎◎全」と「◎◯全」の両方に入る）。</div></section>
+   <section><h2>買い目（三連複・4つのフォーメーション）</h2><div class="sub">チェックを付けたものだけが合計に入ります。買うものにチェックを付けてください。</div>${r.layers.map(gbox).join("")}<details><summary class="sub">1組ずつの内訳（4つ全部を買った場合の金額${hasOdds?"・金額順":""}）</summary>${r.items.map(tk).join("")}</details></section>
+   <section><h2>合計</h2><div class="total">${yen(totalOn)}</div><div class="sub">1人あたり ${yen(Math.round(totalOn/3))}・予算まで残り ${yen(budget-totalOn)}${totalOn!==r.total?`・全部買うと ${yen(r.total)}`:"・全組合せの検算OK"}</div>
+   <div>当たる：3着内の3頭が、上の4つのどれかに入っている</div>
+   ${notes.map(n=>`<div class="warn">${n}</div>`).join("")}
+   <p><button id="copy">買い目をコピー</button></p><div id="copied" class="sub"></div></section>`;
+
+  ready=totalOn;
+  copyText=["【三人共同馬券】"+(st.race?" "+st.race:""),...info.all.map(h=>`${h}番 ${tags(h)}`),
+    ...(lOn.length?lOn.map(l=>`■三連複F ${l.name} ${[0,1,2].map(q=>(q+1)+"頭目 "+slotHorses(info,l.slots[q]).join("・")).join(" ／ ")} ${l.points}点×${yen(l.units*UNIT)}＝${yen(l.amount)}`):["（チェックなし）"]),
+    "合計 "+yen(totalOn)+"（1人 "+yen(Math.round(totalOn/3))+"）"].join("\n");
+}
+function drawPlan(info,budget,fail,abc,r){
+  const out=$("out");
+  if(!r.check)return fail(["検算が合わないため、買い目を表示しません。"]);
   const L=["A","B","C"];
   const tags=h=>[abc.includes(h)?`◎(${L[abc.indexOf(h)]}・${info.support[h]}人)`:"",
     info.circle.includes(h)?"◯":"",info.star.includes(h)?"☆":""].filter(Boolean).join(" ");
@@ -189,7 +401,11 @@ function drawOut(){
     const text=lines.map(([k,v])=>(k?k+" ":"")+v.join("・")).join(" ／ ");
     return {head,text,calc:`${b.tickets.length}点×${yen(b.unit)}＝${yen(amt(b))}`,label:b.label};
   };
-  const list=l=>l.length?l.map(b=>{const x=bet(b);return `<label class="grp${on(b)?" sel":""}"><input type="checkbox" data-on="${esc(bkey(b))}" ${on(b)?"checked":""}><div class="in"><div class="cap">${x.label}　${x.calc}</div><div class="buy">${x.head}</div></div></label>`}).join(""):"<div>なし</div>";
+  const rngB=(b,tan)=>{const e=b.tickets.map(t=>tan?estTanTicket(t,st.odds):(estOdds(t,st.odds)||{}).odds).filter(x=>x>0);
+    if(!e.length)return "";const part=e.length<b.tickets.length?`（${b.tickets.length-e.length}点は目安なし）`:"";
+    const lo=Math.min(...e),hi=Math.max(...e),gm=e.filter(x=>x*b.unit<r.total).length;
+    return `<div class="sub">目安 ${fmt(lo)}${hi!==lo?"〜"+fmt(hi):""}倍${gm?`　合計に届かない${gm}点`:""}${part}</div>`};
+  const list=(l,tan)=>l.length?l.map(b=>{const x=bet(b);return `<label class="grp${on(b)?" sel":""}"><input type="checkbox" data-on="${esc(bkey(b))}" ${on(b)?"checked":""}><div class="in"><div class="cap">${x.label}　${x.calc}</div><div class="buy">${x.head}</div>${rngB(b,tan)}</div></label>`}).join(""):"<div>なし</div>";
   const sumOn=l=>l.filter(on).reduce((s,b)=>s+amt(b),0);
   const totalOn=sumOn(r.main)+sumOn(r.hoken);
   const win=r.N===9
@@ -201,10 +417,10 @@ function drawOut(){
    <div class="sub">N＝${r.N}　a＝${r.a}　${abc.map((h,i)=>L[i]+"＝"+h).join("　")}</div></section>`+
   (tied.length?`<section><h2>◎の順番を確認</h2><div class="sub">支持（◎を付けた人数）が同じ馬があります。3人で決めてください。決めない場合は馬番順です。</div>
    ${tied.map(h=>`<div class="tie"><span>${L[abc.indexOf(h)]}　${h}番</span><button data-up="${h}" ${abc.indexOf(h)>0&&info.support[abc[abc.indexOf(h)-1]]===info.support[h]?"":"disabled"}>上へ</button></div>`).join("")}</section>`:"")+
-  `<section><h2>本線（三連単）</h2><div class="sub">チェックを付けた組だけが合計に入ります。買うものにチェックを付けてください。</div>${list(r.main)}</section>
-   <section><h2>保険（三連複）</h2>${list(r.hoken)}</section>
-   <section><h2>合計</h2><div class="total">${yen(totalOn)}</div><div class="sub">残り ${yen(30000-totalOn)}${totalOn!==r.total?`・全部買うと ${yen(r.total)}`:"・全組合せの検算OK"}</div>
-   ${win.map(w=>`<div>${w}</div>`).join("")}<div class="warn">当たっても払戻が3万円に届かない場合があります。</div>
+  `<section><h2>本線（三連単）</h2><div class="sub">チェックを付けた組だけが合計に入ります。買うものにチェックを付けてください。</div>${list(r.main,true)}</section>
+   <section><h2>保険（三連複）</h2><div class="sub">予算に含めない提案です。買うものにチェックを付けると、合計に足されます。</div>${list(r.hoken,false)}</section>
+   <section><h2>合計</h2><div class="total">${yen(totalOn)}</div><div class="sub">${budget>=totalOn?`予算まで残り ${yen(budget-totalOn)}`:`予算を${yen(totalOn-budget)}超えます（保険は予算外）`}${totalOn!==r.total?`・全部買うと ${yen(r.total)}`:"・全組合せの検算OK"}</div>
+   ${win.map(w=>`<div>${w}</div>`).join("")}<div class="warn">当たっても払戻が合計に届かない場合があります。</div>${r.cap<PLAN_TOTAL?`<div class="sub">予算が${yen(PLAN_TOTAL)}に届かないため、三連単マルチの単価を下げて予算内に収めています（保険は予算に含めません）。</div>`:""}${budget>PLAN_TOTAL?`<div class="sub">予算が${yen(PLAN_TOTAL)}を超える分は、この買い目設計では使いません。</div>`:""}
    <p><button id="copy">買い目をコピー</button></p><div id="copied" class="sub"></div></section>`;
 
   ready=totalOn;
@@ -212,38 +428,46 @@ function drawOut(){
   const mainOn=r.main.filter(on),hokenOn=r.hoken.filter(on);
   copyText=["【三人共同馬券】"+(st.race?" "+st.race:""),...info.all.map(h=>`${h}番 ${tags(h)}`),"■本線",...(mainOn.length?mainOn.map(line):["なし"]),"■保険",...(hokenOn.length?hokenOn.map(line):["なし"]),"合計 "+yen(totalOn)].join("\n");
 }
+function redraw(){drawOdds();drawOut()}
 document.addEventListener("change",e=>{
   const d=e.target.dataset;
   if(e.target.id==="count"){
-    st.count=Number(e.target.value);
+    st.count=Number(e.target.value);st.on={};st.manual=[];
     st.m=st.m.map(p=>p.map(v=>Number(v)>st.count?"":v));
-    st.manual=[];st.on={};save();drawMarks();drawOut();
+    save();drawMarks();redraw();
   }
+  if(e.target.id==="budget"){st.on={};st.budget=Number(e.target.value.replace(/[^0-9]/g,""))||0;e.target.value=st.budget||"";save();drawOut()}
   if(d.on){if(e.target.checked)st.on[d.on]=true;else delete st.on[d.on];save();drawOut()}
-  if(d.p!==undefined){st.m[d.p][d.j]=e.target.value;st.manual=[];st.on={};save();drawOut()}
+  if(d.p!==undefined){st.m[d.p][d.j]=e.target.value;st.manual=[];st.on={};save();redraw()}
 });
 document.addEventListener("input",e=>{
   if(e.target.id==="race"){st.race=e.target.value;save();drawOut()}
+  if(e.target.id==="budget"){const v=Number(e.target.value.replace(/[^0-9]/g,""))||0;if(v!==st.budget){st.budget=v;st.on={};save();drawOut()}}
+  if(e.target.dataset.o){
+    const v=e.target.value.trim();
+    if(v==="")delete st.odds[e.target.dataset.o];else st.odds[e.target.dataset.o]=v;
+    save();drawOut();
+  }
 });
 let armed=false;
 document.addEventListener("click",e=>{
   const t=e.target;
   if(t.dataset.up){
     const o=orderHonmei(analyze(people()),{},st.manual),i=o.indexOf(Number(t.dataset.up));
-    [o[i-1],o[i]]=[o[i],o[i-1]];st.manual=o;st.on={};save();drawOut();
+    [o[i-1],o[i]]=[o[i],o[i-1]];st.manual=o;st.on={};save();redraw();
   }
   if(t.id==="keep"){
     if(!ready){$("kept").textContent="買い目が出てから保存してください。";return}
-    const item={at:new Date().toLocaleString("ja-JP",{dateStyle:"short",timeStyle:"short"}),race:st.race,count:st.count,
-      m:st.m.map(p=>[...p]),manual:[...st.manual],on:{...st.on},total:ready,text:copyText};
+    const item={at:new Date().toLocaleString("ja-JP",{dateStyle:"short",timeStyle:"short"}),race:st.race,count:st.count,budget:st.budget,
+      m:st.m.map(p=>[...p]),manual:[...st.manual],odds:{...st.odds},on:{...st.on},total:ready,text:copyText};
     st.history.unshift(item);
     let ok=true;try{localStorage.setItem(KEY,JSON.stringify(st))}catch(err){ok=false}
     drawHistory();$("kept").textContent=ok?"保存しました":"この環境では保存できません。コピーして残してください。";
   }
   if(t.dataset.load){
     const h=st.history[t.dataset.load];
-    Object.assign(st,{race:h.race,count:h.count,m:h.m.map(p=>[...p]),manual:[...h.manual],on:{...(h.on||{})}});
-    save();drawRace();drawMarks();drawOut();scrollTo(0,0);
+    Object.assign(st,{race:h.race,count:h.count,budget:h.budget||30000,m:h.m.map(p=>[...p]),manual:[...(h.manual||[])],odds:{...(h.odds||{})},on:{...(h.on||{})}});
+    save();drawRace();drawMarks();redraw();scrollTo(0,0);
   }
   if(t.dataset.del){
     if(t.textContent!=="もう一度で削除"){t.textContent="もう一度で削除";setTimeout(()=>t.textContent="削除",3000);return}
@@ -255,10 +479,10 @@ document.addEventListener("click",e=>{
   }
   if(t.id==="reset"){
     if(!armed){armed=true;t.textContent="もう一度押すと消えます";setTimeout(()=>{armed=false;t.textContent="入力を消す（履歴は残ります）"},3000);return}
-    armed=false;t.textContent="入力を消す（履歴は残ります）";st=Object.assign(blank(),{history:st.history});save();drawRace();drawMarks();drawOut();
+    armed=false;t.textContent="入力を消す（履歴は残ります）";st=Object.assign(blank(),{history:st.history});save();drawRace();drawMarks();redraw();
   }
 });
-drawRace();drawMarks();drawOut();drawHistory();
+drawRace();drawMarks();redraw();drawHistory();
 </script>
 <script>
 if("serviceWorker" in navigator){

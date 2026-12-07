@@ -1,4 +1,4 @@
-const C="sanin-baken-v6";
+const C="sanin-baken-v15";
 const FILES=["./","index.html"];
 self.addEventListener("install",e=>e.waitUntil(caches.open(C).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
